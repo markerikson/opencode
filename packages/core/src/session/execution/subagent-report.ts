@@ -87,6 +87,18 @@ export const make = (deps: Deps) => {
     return false
   })
 
+  // Children whose last report still listed background work, so their next idle is the final result.
+  const awaitingFinal = new Set<SessionSchema.ID>()
+
+  // Only a report owed to a subagent call reaches the parent: the Job's own report, or the later
+  // idle that settles background work that report said was still running. Other idles (for
+  // example a user prompting the child directly) produce no report at all.
+  const trackOutstanding = (report: Job.SubagentOutboxReport) => {
+    const childID = report.recovery.childSessionID
+    if (report.recovery.outstanding?.length) awaitingFinal.add(childID)
+    else awaitingFinal.delete(childID)
+  }
+
   const deliverReport = Effect.fnUntraced(function* (report: Job.SubagentOutboxReport) {
     const parentID = report.recovery.parentSessionID
     if (
@@ -143,6 +155,7 @@ export const make = (deps: Deps) => {
       ),
     )
     if (!delivered) return
+    trackOutstanding(report)
     const parent = yield* deps.store.get(parentID)
     if (parent && !parent.revert && !(yield* hasInactiveWorkerAncestor(parentID))) yield* deps.wake(parentID)
   })
@@ -157,10 +170,11 @@ export const make = (deps: Deps) => {
     const initial = yield* deps.store.get(sessionID)
     // An automation run's child or a Code Mode agent() child finishes quietly; only a follow-up the parent sent through a Job reports back.
     if (
+      jobState.mode === "none" &&
       (!initial?.parentID ||
         Automation.isRunSession(sessionID) ||
-        CodeModeAgents.sessionMarker(sessionID, initial.metadata) !== undefined) &&
-      jobState.mode === "none"
+        CodeModeAgents.sessionMarker(sessionID, initial.metadata) !== undefined ||
+        !awaitingFinal.has(sessionID))
     ) {
       return {
         commit: () => deps.store.release(sessionID, period?.startedSeq),
