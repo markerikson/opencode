@@ -521,7 +521,7 @@ describe("subagent idle reports end to end", () => {
   )
 
   e2e.live(
-    "reports every directly prompted busy period on a finished background child",
+    "keeps directly prompted busy periods on a finished background child quiet",
     () =>
       Effect.gen(function* () {
         const h = yield* harness()
@@ -554,18 +554,12 @@ describe("subagent idle reports end to end", () => {
         yield* h.jobs.wait({ id: childID })
 
         yield* h.sessions.prompt({ sessionID: childID, text: "Follow up" })
-        yield* waitForReports(h, h.parent.id, 2)
-        const second = (yield* deliveredReports(h, h.parent.id))[1]!
-        expect(second.text).toContain("second answer")
-        expect(second.text).not.toContain(quote)
-
+        yield* h.sessions.wait(childID)
         yield* h.sessions.prompt({ sessionID: childID, text: "Follow up again" })
-        yield* waitForReports(h, h.parent.id, 3)
-        const third = (yield* deliveredReports(h, h.parent.id))[2]!
-        expect(third.text).toContain("third answer")
-        expect(third.text).not.toContain("second answer")
-        const ids = (yield* deliveredReports(h, h.parent.id)).map((report) => report.id)
-        expect(new Set(ids).size).toBe(3)
+        yield* h.sessions.wait(childID)
+        const childRequests = (yield* h.llm.requests()).filter((request) => request.model.id === "reviewer")
+        expect(childRequests).toHaveLength(3)
+        expect(yield* deliveredReports(h, h.parent.id)).toHaveLength(1)
         expect(yield* h.jobs.pendingBackground).toEqual([])
       }),
     30_000,

@@ -105,6 +105,16 @@ export const make = (deps: Deps) => {
   const held = new Map<SessionSchema.ID, Held>()
   const finishing = new Set<SessionSchema.ID>()
   const pendingRechecks = new Set<SessionSchema.ID>()
+  // Only a report owed to a subagent call reaches the parent. Without subagent_join, a report may
+  // list background work that is still running; the child's next idle then settles that work and
+  // still reports. Any other idle with no Job (for example a user prompting the child directly)
+  // finishes quietly.
+  const awaitingFinal = new Set<SessionSchema.ID>()
+  const trackOutstanding = (report: Job.SubagentOutboxReport) => {
+    const childID = report.recovery.childSessionID
+    if (report.recovery.outstanding?.length) awaitingFinal.add(childID)
+    else awaitingFinal.delete(childID)
+  }
   let settledVersion = 0
   const joinEnabled = (
     session: SessionSchema.ID | SessionSchema.Info,
@@ -242,6 +252,7 @@ export const make = (deps: Deps) => {
         ),
       )
       if (!delivered) return
+      trackOutstanding(report)
       const parent = yield* deps.store.get(parentID)
       if (parent && !parent.revert && !(yield* hasInactiveWorkerAncestor(parentID))) yield* wake(parentID)
     }).pipe(Effect.ensuring(unhold))
@@ -421,7 +432,7 @@ export const make = (deps: Deps) => {
     const reportEligible =
       initial?.parentID !== undefined &&
       !Automation.isRunSession(sessionID) &&
-      (marker === undefined || liveJob)
+      liveJob
     // joinEnabled acquires the Session's Location instance; root sessions, non-reporting
     // children, and failed turns whose Location is not already live skip it so a stuck
     // Location cannot deadlock settlement.
@@ -496,12 +507,13 @@ export const make = (deps: Deps) => {
     const boundGeneration = period?.boundGeneration ?? priorHeld?.boundGeneration
     if (priorHeld) held.delete(sessionID)
     const jobState = earlyJobState ?? (yield* deps.jobs.prepareSubagentReport(sessionID, boundGeneration))
-    // An automation run's child or a Code Mode agent() child finishes quietly; only a follow-up the parent sent through a Job reports back.
+    // A child with no Job owed a report finishes quietly; only a subagent call (spawn or follow-up) reports back.
     if (
+      jobState.mode === "none" &&
       (!initial?.parentID ||
         Automation.isRunSession(sessionID) ||
-        marker !== undefined) &&
-      jobState.mode === "none"
+        marker !== undefined ||
+        !awaitingFinal.has(sessionID))
     ) {
       return {
         mode: jobState.mode,

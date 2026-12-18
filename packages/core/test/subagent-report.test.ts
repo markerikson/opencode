@@ -46,12 +46,21 @@ const it = testEffect(
 )
 
 type SessionID = SessionSchema.ID
+
+const recoveryFor = (parent: SessionID, child: SessionID, description = "Child audit") => ({
+  kind: "subagent" as const,
+  parentSessionID: parent,
+  childSessionID: child,
+  agent: "explore",
+  description,
+})
 type Drain = (input: Parameters<SessionRunner.Interface["drain"]>[0]) => Effect.Effect<void, SessionRunner.RunError>
 
 describe("SubagentReport settlement", () => {
-  it.effect("reports a directly prompted child when it goes idle", () =>
+  it.effect("keeps a directly prompted child quiet and reports a subagent Job's run", () =>
     Effect.gen(function* () {
       const database = yield* Database.Service
+      const jobs = yield* Job.Service
       const parent = sessionID("ses_direct_parent")
       const child = sessionID("ses_direct_child")
       yield* seedSessions(database, [parent])
@@ -59,14 +68,18 @@ describe("SubagentReport settlement", () => {
 
       const scope = yield* Scope.make()
       yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
-      const context = yield* buildExecution(scope, replies(database, child, "Investigation complete"))
+      const context = yield* buildExecution(scope, replies(database, child, "Direct answer", "Investigation complete"))
       const execution = Context.get(context, SessionExecution.Service)
 
       yield* execution.wake(child)
       yield* execution.awaitIdle(child)
       yield* execution.awaitIdle(parent)
-
       expect(yield* claims(database)).toEqual({ [parent]: false, [child]: false })
+      expect(yield* SessionInbox.list(database.db, parent)).toEqual([])
+
+      const job = yield* SubagentJob.start(jobs, execution, recoveryFor(parent, child, "Direct audit"))
+      yield* jobs.wait({ id: job.id })
+      yield* execution.awaitIdle(parent)
       expect(yield* SessionInbox.list(database.db, parent)).toMatchObject([
         {
           type: "synthetic",
@@ -279,8 +292,8 @@ describe("SubagentReport settlement", () => {
       expect(yield* execution.interrupt(stopping)).toBe(true)
       expect(yield* execution.isActive(stopping)).toBe(true)
 
-      yield* execution.wake(child)
-      yield* execution.awaitIdle(child)
+      const job = yield* SubagentJob.start(jobs, execution, recoveryFor(parent, child, "Background audit"))
+      yield* jobs.wait({ id: job.id })
 
       // The report does not wait for descendants: they are genuinely draining right now.
       expect(yield* execution.isActive(active)).toBe(true)
@@ -309,7 +322,7 @@ describe("SubagentReport settlement", () => {
     }),
   )
 
-  it.effect("reports each later busy period with its own boundary and without stale running work", () =>
+  it.effect("reports the busy period that settles listed background work, then keeps a direct prompt quiet", () =>
     Effect.gen(function* () {
       const database = yield* Database.Service
       const jobs = yield* Job.Service
@@ -334,8 +347,8 @@ describe("SubagentReport settlement", () => {
       )
       const execution = Context.get(context, SessionExecution.Service)
 
-      yield* execution.wake(child)
-      yield* execution.awaitIdle(child)
+      const job = yield* SubagentJob.start(jobs, execution, recoveryFor(parent, child, "Turn audit"))
+      yield* jobs.wait({ id: job.id })
       const first = yield* SessionInbox.list(database.db, parent)
       expect(text(first[0])).toContain("Started tests")
       expect(text(first[0])).toContain("Background work still running:\n- shell (sh_turn): bun test")
@@ -356,7 +369,7 @@ describe("SubagentReport settlement", () => {
       expect(text(second[1])).not.toContain("Started tests")
       expect(text(second[1])).not.toContain("Background work still running:")
 
-      // A human or parent follow-up prompt is another period with its own answer.
+      // A user prompting the child directly is not owed to the parent.
       const inbox = yield* SessionInbox.Service
       yield* inbox.admit({
         id: SessionMessage.ID.create(),
@@ -365,10 +378,7 @@ describe("SubagentReport settlement", () => {
       })
       yield* execution.wake(child)
       yield* execution.awaitIdle(child)
-      const third = yield* SessionInbox.list(database.db, parent)
-      expect(third).toHaveLength(3)
-      expect(text(third[2])).toContain("Follow-up answer")
-      expect(text(third[2])).not.toContain("Tests green")
+      expect(yield* SessionInbox.list(database.db, parent)).toHaveLength(2)
     }),
   )
 
@@ -466,14 +476,14 @@ describe("SubagentReport settlement", () => {
       })
       const execution = Context.get(context, SessionExecution.Service)
 
-      yield* execution.wake(failed)
-      yield* execution.awaitIdle(failed)
+      const failedJob = yield* SubagentJob.start(jobs, execution, recoveryFor(parent, failed))
+      yield* jobs.wait({ id: failedJob.id })
       const reports = yield* SessionInbox.list(database.db, parent)
       expect(text(reports[0])).toContain('state="error"')
       expect(text(reports[0])).toContain("Disconnected")
       expect(text(reports[0])).toContain("Background work still running:\n- shell (sh_fail): bun test")
 
-      yield* execution.resume(cancelled).pipe(Effect.forkIn(scope))
+      yield* SubagentJob.start(jobs, execution, recoveryFor(parent, cancelled))
       yield* Deferred.await(started)
       expect(yield* execution.interrupt(cancelled)).toBe(true)
       yield* execution.awaitIdle(cancelled)
@@ -571,14 +581,6 @@ describe("SubagentReport settlement", () => {
 })
 
 describe("SubagentReport under subagent_join", () => {
-  const recoveryFor = (parent: SessionID, child: SessionID, description = "Child audit") => ({
-    kind: "subagent" as const,
-    parentSessionID: parent,
-    childSessionID: child,
-    agent: "explore",
-    description,
-  })
-
   const stopTreeFor = (
     jobs: Job.Interface,
     execution: SessionExecution.Interface,
@@ -997,7 +999,7 @@ describe("SubagentReport under subagent_join", () => {
     }),
   )
 
-  it.effect("reports only the later turn after a persistent shell exits and wakes the subagent", () =>
+  it.effect("keeps the later turn quiet when a persistent shell exits and wakes the reported subagent", () =>
     Effect.gen(function* () {
       const database = yield* Database.Service
       const jobs = yield* Job.Service
@@ -1042,12 +1044,8 @@ describe("SubagentReport under subagent_join", () => {
       yield* execution.wake(child)
       yield* execution.awaitIdle(child)
 
-      const reports = yield* SessionInbox.list(database.db, parent)
-      expect(reports).toHaveLength(2)
-      expect(text(reports[1])).toContain("Turn two")
-      expect(text(reports[1])).not.toContain("Turn one")
-      expect(text(reports[1])).not.toContain('state="running"')
-      expect(text(reports[1])).not.toContain("Background work still running:")
+      // Persistent shells are excluded from the report the parent waited for, so nothing is owed.
+      expect(yield* SessionInbox.list(database.db, parent)).toHaveLength(1)
     }),
   )
 
@@ -1129,7 +1127,7 @@ describe("SubagentReport under subagent_join", () => {
     }),
   )
 
-  it.effect("persists a running job row with afterSeq when a mode-none hold defers work", () =>
+  it.effect("keeps a woken, already-reported child quiet without holding when it starts owned work", () =>
     Effect.gen(function* () {
       const database = yield* Database.Service
       const jobs = yield* Job.Service
@@ -1167,18 +1165,11 @@ describe("SubagentReport under subagent_join", () => {
       yield* execution.awaitIdle(child)
 
       const rows = yield* database.db.select().from(JobTable).where(eq(JobTable.id, child)).all().pipe(Effect.orDie)
-      expect(rows).toHaveLength(1)
-      expect(rows[0]).toMatchObject({ id: child, kind: "subagent", status: "running" })
-      expect((rows[0]?.recovery as { afterSeq?: number } | undefined)?.afterSeq).toEqual(expect.any(Number))
-      expect(yield* SessionInbox.list(database.db, parent)).toEqual([])
-      expect((yield* jobs.get(child))?.status).toBe("running")
+      expect(rows).toEqual([])
+      expect(yield* jobs.get(child)).toBeUndefined()
 
       yield* jobs.cancel("sh_join_mode_none", { quiet: true })
-      const reports = yield* SessionInbox.list(database.db, parent)
-      expect(reports).toHaveLength(1)
-      expect(text(reports[0])).toContain("Woken into owned work")
-      yield* jobs.wait({ id: child })
-      expect((yield* jobs.get(child))?.status).toBeUndefined()
+      expect(yield* SessionInbox.list(database.db, parent)).toEqual([])
     }),
   )
 
@@ -1405,24 +1396,45 @@ describe("SubagentReport outbox", () => {
   it.effect("rolls back the idle projection and claim release when the report insert fails", () =>
     Effect.gen(function* () {
       const database = yield* Database.Service
+      const jobs = yield* Job.Service
       const parent = sessionID("ses_rollback_parent")
       const child = sessionID("ses_rollback_child")
       yield* seedSessions(database, [parent])
       yield* seedSessions(database, [child], { parent_id: parent })
       const context = yield* buildExecution(yield* Scope.Scope, () =>
-        seedAssistant(database, child, 100, "Answer to report").pipe(Effect.asVoid),
+        Effect.gen(function* () {
+          const seq = yield* Bus.latestSequence(database.db, child)
+          yield* seedAssistant(database, child, seq + 1, "Answer to report")
+        }),
       )
       const execution = Context.get(context, SessionExecution.Service)
+      // A report that lists running background work makes the child's next idle owe a report too.
+      yield* jobs.start({
+        id: "sh_rollback",
+        type: "shell",
+        recovery: { kind: "shell", sessionID: child, shellID: "sh_rollback", command: "bun test" },
+        background: true,
+        run: Effect.never,
+      })
+      const job = yield* SubagentJob.start(jobs, execution, recoveryFor(parent, child))
+      yield* jobs.wait({ id: job.id })
+      yield* execution.awaitIdle(parent)
+      expect(yield* SessionInbox.list(database.db, parent)).toHaveLength(1)
       yield* Effect.acquireRelease(
         database.db.run(sql`CREATE TRIGGER fail_report BEFORE INSERT ON job BEGIN SELECT RAISE(ABORT, 'forced'); END`),
         () => database.db.run(sql`DROP TRIGGER fail_report`).pipe(Effect.orDie),
       )
 
+      const before = yield* database.db.select().from(SessionTable).where(eq(SessionTable.id, child)).get()
       const exit = yield* execution.resume(child).pipe(Effect.exit)
       expect(Exit.isFailure(exit) && Cause.pretty(exit.cause)).toContain("forced")
       const row = yield* database.db.select().from(SessionTable).where(eq(SessionTable.id, child)).get()
-      expect(row).toMatchObject({ time_suspended: expect.any(Number), time_idle: null, idle_outcome: null })
-      expect(yield* SessionInbox.list(database.db, parent)).toEqual([])
+      expect(row).toMatchObject({
+        time_suspended: expect.any(Number),
+        time_idle: before?.time_idle,
+        idle_outcome: before?.idle_outcome,
+      })
+      expect(yield* SessionInbox.list(database.db, parent)).toHaveLength(1)
     }),
   )
 

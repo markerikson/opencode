@@ -760,7 +760,7 @@ describe("SessionRestart background recovery", () => {
     }),
   )
 
-  it.live("counts a suspended parent's restart attempt before its shell-woken child can wake it", () =>
+  it.live("counts a suspended parent's restart attempt and keeps its shell-woken child quiet without a subagent Job", () =>
     Effect.gen(function* () {
       const db = yield* Database.Service
       const jobs = yield* Job.Service
@@ -833,7 +833,6 @@ describe("SessionRestart background recovery", () => {
       yield* execution.awaitIdle(parent)
       expect((yield* store.context(parent)).filter((message) => message.type === "synthetic")).toMatchObject([
         { metadata: { notice: "restart" } },
-        { metadata: { source: "subagent", childID: child } },
       ])
     }),
   )
