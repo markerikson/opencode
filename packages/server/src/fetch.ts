@@ -5,7 +5,6 @@ import { HttpEffect, HttpMiddleware, HttpRouter, HttpServer } from "effect/http"
 import { SessionRestart } from "@opencode/core/session/execution/restart"
 import type { LayerNode } from "@opencode/util/effect/layer-node"
 import { type CorsOptions, isAllowedCorsOrigin } from "./cors"
-import { etagMiddleware } from "./middleware/etag"
 import { RequestSite } from "./request-site"
 import { withoutParentSpan } from "./request-tracing"
 import { createRoutes } from "./routes"
@@ -33,7 +32,6 @@ export const makeWithContext = Effect.fn("ServerFetch.makeWithContext")(function
 export const middleware = (options: CorsOptions) =>
   flow(
     RequestSite.middleware(options),
-    etagMiddleware,
     HttpMiddleware.cors({
       allowedOrigins: (origin) => isAllowedCorsOrigin(origin, options),
       exposedHeaders: ["etag", "vary"],

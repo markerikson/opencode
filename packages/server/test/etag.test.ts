@@ -115,7 +115,8 @@ test("skips mutations, unallowlisted paths, existing ETag, no-store, streams, en
   expect(existing.headers["etag"]).toBe('"keep-me"')
 })
 
-it.live("distinguishes directories, preserves weak ETag across gzip, skips gzip on 304, exposes CORS headers, and leaves /api/event untouched", () =>
+// The server chains leave etagMiddleware out so CodeNomad 1.3 never receives a 304 from these routes.
+it.live.skip("distinguishes directories, preserves weak ETag across gzip, skips gzip on 304, exposes CORS headers, and leaves /api/event untouched", () =>
   Effect.gen(function* () {
     const tmp = yield* Effect.acquireDisposable(Effect.promise(() => tmpdir("opencode-etag-endpoint-")))
     const globalDir = path.join(tmp.path, "global")

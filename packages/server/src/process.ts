@@ -23,7 +23,6 @@ import { ServerAuth } from "./auth"
 import { isAllowedCorsOrigin } from "./cors"
 import { machinesEnabled } from "./handlers/machine"
 import { authorizedRequest, unauthorizedResponse } from "./middleware/authorization"
-import { etagMiddleware } from "./middleware/etag"
 import { REDACTED_URL_PARAMS, withoutParentSpan } from "./request-tracing"
 import { RemoteAccess } from "./remote-access"
 import { RequestSite } from "./request-site"
@@ -153,7 +152,6 @@ export const start = Effect.fn("ServerProcess.start")(function* <E, R>(
       (transform ? transform(app) : app).pipe(
         RequestSite.middleware(options),
         compressEventStream,
-        etagMiddleware,
         HttpMiddleware.compression(),
         HttpMiddleware.cors({
           allowedOrigins: (origin) => isAllowedCorsOrigin(origin, options),
